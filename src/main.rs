@@ -15,7 +15,7 @@ use windows_sys::Win32::Graphics::Gdi::*;
 use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows_sys::Win32::System::Com::{CoInitializeEx, CoTaskMemFree, COINIT_APARTMENTTHREADED};
 use windows_sys::Win32::System::Registry::*;
-use windows_sys::Win32::System::Threading::{CreateMutexW, GetCurrentThreadId};
+use windows_sys::Win32::System::Threading::{CreateMutexW, GetCurrentProcessId, GetCurrentThreadId};
 use windows_sys::Win32::System::Time::{FileTimeToSystemTime, SystemTimeToTzSpecificLocalTime};
 use windows_sys::Win32::Globalization::{GetDateFormatEx, GetTimeFormatEx, TIME_NOSECONDS};
 use windows_sys::Win32::UI::Controls::*;
@@ -459,12 +459,16 @@ fn ensure_widget() {
             });
             update_tooltip();
         }
+        destroy_strays(taskbar, widget);
 
         let mut tb = std::mem::zeroed::<RECT>();
         GetWindowRect(taskbar, &mut tb);
         let tray = FindWindowExW(taskbar, null_mut(), w!("TrayNotifyWnd"), null());
         let mut tr = std::mem::zeroed::<RECT>();
-        if tray.is_null() || GetWindowRect(tray, &mut tr) == 0 {
+        // While the taskbar is being laid out (display change, sign-in) the
+        // tray can report an empty rect; placing against it would park the
+        // widget at the bar's left end.
+        if tray.is_null() || GetWindowRect(tray, &mut tr) == 0 || tr.right <= tr.left || tr.bottom <= tr.top {
             tr = tb;
             tr.left = tb.right;
             tr.top = tb.bottom;
@@ -585,6 +589,28 @@ fn ensure_widget() {
             SetWindowPos(widget, HWND_TOP, pos.0, pos.1, pos.2, pos.3,
                 SWP_NOACTIVATE | SWP_SHOWWINDOW);
         }
+    }
+}
+
+/// Destroys any widget window of this process in the taskbar other than
+/// `keep`: a copy left behind would sit there frozen with old numbers.
+unsafe fn destroy_strays(taskbar: HWND, keep: HWND) {
+    let me = GetCurrentProcessId();
+    let mut strays = Vec::new();
+    let mut child = null_mut();
+    loop {
+        child = FindWindowExW(taskbar, child, w!("ClaudeUsageWidget"), null());
+        if child.is_null() {
+            break;
+        }
+        let mut pid = 0;
+        GetWindowThreadProcessId(child, &mut pid);
+        if child != keep && pid == me {
+            strays.push(child);
+        }
+    }
+    for w in strays {
+        DestroyWindow(w);
     }
 }
 
@@ -1834,8 +1860,13 @@ unsafe extern "system" fn ctl_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM)
             0
         }
         _ if msg == tb_msg && msg != 0 => {
-            // Explorer restarted: our old widget died with the old taskbar.
-            with(|s| s.widget = null_mut());
+            // Explorer restarted, or the taskbar was rebuilt after a display
+            // change. In the second case the taskbar, and our widget in it,
+            // survive: destroy the old one, or it stays behind as a frozen copy.
+            let old = with(|s| std::mem::replace(&mut s.widget, null_mut()));
+            if !old.is_null() && IsWindow(old) != 0 {
+                DestroyWindow(old);
+            }
             ensure_widget();
             0
         }
