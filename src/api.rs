@@ -51,12 +51,17 @@ pub enum FetchError {
 impl FetchError {
     pub fn message(&self) -> String {
         match self {
-            FetchError::NoLogin => "No Claude Code login found. Run `claude` and sign in.".into(),
-            FetchError::LoginExpired => "Login expired. Run `claude` and sign in again.".into(),
+            FetchError::NoLogin => "Not signed in. Right-click → Sign in.".into(),
+            FetchError::LoginExpired => "Login expired. Right-click → Sign in again.".into(),
             FetchError::RateLimited => "Rate limited, retrying later.".into(),
             FetchError::Busy => "Login is being refreshed, retrying.".into(),
             FetchError::Other(s) => s.clone(),
         }
+    }
+
+    /// The user has to sign in (again) before this account can be read.
+    pub fn needs_login(&self) -> bool {
+        matches!(self, FetchError::NoLogin | FetchError::LoginExpired)
     }
 }
 
@@ -74,6 +79,44 @@ pub fn default_dir() -> PathBuf {
     }
     let home = std::env::var("USERPROFILE").unwrap_or_else(|_| ".".into());
     PathBuf::from(home).join(".claude")
+}
+
+/// Finds the `claude` command: on PATH (native install, or npm's `claude.cmd`),
+/// or where the native installer puts it.
+pub fn find_claude() -> Option<PathBuf> {
+    let mut dirs: Vec<PathBuf> = std::env::var_os("PATH")
+        .map(|p| std::env::split_paths(&p).collect())
+        .unwrap_or_default();
+    if let Ok(home) = std::env::var("USERPROFILE") {
+        dirs.push(PathBuf::from(home).join(".local").join("bin"));
+    }
+    ["claude.exe", "claude.cmd"]
+        .iter()
+        .find_map(|name| dirs.iter().map(|d| d.join(name)).find(|p| p.is_file()))
+}
+
+/// Starts `claude auth login` for the login kept in `dir`, in its own console
+/// window so the user can follow it (it opens the browser to sign in).
+pub fn start_login(claude: &Path, dir: &Path, email: Option<&str>) -> std::io::Result<std::process::Child> {
+    use std::os::windows::process::CommandExt;
+    const CREATE_NEW_CONSOLE: u32 = 0x0000_0010;
+    let mut cmd = std::process::Command::new(claude);
+    cmd.args(["auth", "login"]);
+    if let Some(e) = email {
+        cmd.args(["--email", e]);
+    }
+    // Claude Code uses plain `~/.claude` when CLAUDE_CONFIG_DIR is unset, and
+    // setting it to that folder would move `.claude.json` into it. Any other
+    // folder is only reached through CLAUDE_CONFIG_DIR.
+    let norm = |p: &Path| p.to_string_lossy().trim_end_matches(['\\', '/']).to_lowercase();
+    let is_home = std::env::var("USERPROFILE")
+        .is_ok_and(|h| norm(&PathBuf::from(h).join(".claude")) == norm(dir));
+    if is_home {
+        cmd.env_remove("CLAUDE_CONFIG_DIR");
+    } else {
+        cmd.env("CLAUDE_CONFIG_DIR", dir);
+    }
+    cmd.creation_flags(CREATE_NEW_CONSOLE).spawn()
 }
 
 fn creds_path(dir: &Path) -> PathBuf {
