@@ -54,7 +54,7 @@ If you run Claude Code with another config folder (e.g. `CLAUDE_CONFIG_DIR=$HOME
 
 | Problem | Fix |
 |---|---|
-| Numbers dimmed, tooltip says to sign in | Run `claude` and sign in again. |
+| Numbers dimmed, tooltip says to sign in | Right-click → **Sign in to …** (runs `claude auth login` for that account), or run `claude auth login` yourself. |
 | `–` instead of numbers | Check your internet, or hover for the error. |
 | Widget overlaps app icons | Make it narrower under **Customize** (hide labels or icon, smaller font). |
 | Not on my second monitor | Only the main taskbar is supported. |

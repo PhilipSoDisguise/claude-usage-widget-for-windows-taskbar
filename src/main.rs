@@ -31,6 +31,7 @@ use windows_sys::core::w;
 const WM_APP_RESULT: u32 = WM_APP + 1;
 const WM_APP_CSWAP: u32 = WM_APP + 2; // claude-swap finished; lparam: Box<Result<(), String>>
 const WM_APP_UPDATE: u32 = WM_APP + 3; // update check or install finished; lparam: Box<UpdateMsg>
+const WM_APP_LOGIN: u32 = WM_APP + 4; // `claude auth login` window closed; wparam: account id
 const T_LAYOUT: usize = 1; // keeps the widget attached and positioned
 const T_ROLL: usize = 5; // animation frames while numbers roll
 /// How long a changed number rolls.
@@ -71,6 +72,7 @@ const DEV: bool = cfg!(any(debug_assertions, feature = "dev"));
 const FAKE_DATA_SECS: u32 = 15;
 const ID_ADD_ACCOUNT: usize = 7;
 const ID_REMOVE_BASE: usize = 300; // + index into accounts
+const ID_LOGIN_BASE: usize = 700; // + index into accounts
 const ID_PER_COL_BASE: usize = 400; // + accounts per column (1 to 3)
 const DEFAULT_PER_COL: u32 = 2;
 const ID_FONT_BASE: usize = 200; // + index into FONT_SIZES
@@ -147,6 +149,10 @@ struct Account {
     prev: Option<(api::Usage, Instant)>,
     last_ok: Option<i64>,
     error: Option<String>,
+    /// The last fetch failed because the login is missing or expired.
+    needs_login: bool,
+    /// A `claude auth login` window for this account is open.
+    signing_in: bool,
     fetching: bool,
     /// Rate-limit errors in a row; each one doubles the wait.
     rate_limited: u32,
@@ -155,7 +161,10 @@ struct Account {
 impl Account {
     fn new(id: u32, dir: PathBuf) -> Account {
         let label = api::account_label(&dir);
-        Account { id, dir, label, usage: None, prev: None, last_ok: None, error: None, fetching: false, rate_limited: 0 }
+        Account {
+            id, dir, label, usage: None, prev: None, last_ok: None, error: None,
+            needs_login: false, signing_in: false, fetching: false, rate_limited: 0,
+        }
     }
 
     fn is_stale(&self) -> bool {
@@ -395,8 +404,12 @@ fn on_result(res: FetchResult) {
                 a.usage = Some(u);
                 a.last_ok = Some(now());
                 a.error = None;
+                a.needs_login = false;
             }
-            Err(e) => a.error = Some(e.message()),
+            Err(e) => {
+                a.needs_login = e.needs_login();
+                a.error = Some(e.message());
+            }
         }
         if limited {
             a.rate_limited += 1;
@@ -936,6 +949,40 @@ unsafe fn add_account() {
     start_fetch(id);
 }
 
+/// Runs `claude auth login` for an account whose login is missing or expired,
+/// in a console window, and reads its usage again once that window closes.
+/// This writes the same credentials file Claude Code reads, so the user does
+/// not have to quit a running `claude` session to sign in.
+unsafe fn sign_in(index: usize) {
+    let job = with(|s| {
+        let a = s.accounts.get(index).filter(|a| !a.signing_in)?;
+        Some((s.ctl as isize, a.id, a.dir.clone(), a.label.clone()))
+    });
+    let Some((ctl, id, dir, label)) = job else { return };
+    let Some(claude) = api::find_claude() else {
+        message(
+            "Couldn't find the `claude` command.\n\nInstall Claude Code, or open a terminal and run \
+             `claude auth login` yourself.",
+            MB_OK | MB_ICONWARNING,
+        );
+        return;
+    };
+    // The label is the account's email once Claude Code has stored it.
+    let email = label.contains('@').then_some(label.as_str());
+    let mut child = match api::start_login(&claude, &dir, email) {
+        Ok(c) => c,
+        Err(e) => {
+            message(&format!("Couldn't start `claude auth login`:\n\n{e}"), MB_OK | MB_ICONWARNING);
+            return;
+        }
+    };
+    with(|s| s.accounts.iter_mut().filter(|a| a.id == id).for_each(|a| a.signing_in = true));
+    std::thread::spawn(move || {
+        let _ = child.wait();
+        unsafe { PostMessageW(ctl as HWND, WM_APP_LOGIN, id as WPARAM, 0) };
+    });
+}
+
 unsafe fn remove_account(index: usize) {
     let Some(label) = with(|s| s.accounts.get(index).map(|a| a.label.clone())) else { return };
     let text = format!("Remove {label} from the widget?\n\nThis doesn't sign it out of Claude Code.");
@@ -1432,6 +1479,22 @@ unsafe fn show_menu() {
         set_menu_dot(menu, ID_FAKE_DATA, setting_checked(ID_FAKE_DATA) == Some(true));
     }
     AppendMenuW(menu, MF_SEPARATOR, 0, null());
+    // Accounts whose login is missing or expired.
+    let logins = with(|s| {
+        s.accounts.iter().map(|a| (a.needs_login, a.signing_in)).collect::<Vec<_>>()
+    });
+    for (i, &(needs, busy)) in logins.iter().enumerate() {
+        if !needs {
+            continue;
+        }
+        let label = labels[i].replace('&', "&&");
+        let (flags, text) = if busy {
+            (MF_STRING | MF_GRAYED, format!("Signing in to {label}…"))
+        } else {
+            (MF_STRING, format!("Sign in to {label}…"))
+        };
+        AppendMenuW(menu, flags, ID_LOGIN_BASE + i, wide(&text).as_ptr());
+    }
     AppendMenuW(menu, MF_STRING, ID_REFRESH, w!("Refresh now"));
     AppendMenuW(menu, MF_STRING, ID_OPEN, w!("Open usage page"));
     // Only when claude-swap was installed at launch.
@@ -1476,6 +1539,9 @@ unsafe fn show_menu() {
         ID_ADD_ACCOUNT => add_account(),
         id if (ID_REMOVE_BASE..ID_REMOVE_BASE + labels.len()).contains(&id) => {
             remove_account(id - ID_REMOVE_BASE);
+        }
+        id if (ID_LOGIN_BASE..ID_LOGIN_BASE + labels.len()).contains(&id) => {
+            sign_in(id - ID_LOGIN_BASE);
         }
         ID_OPEN => open_usage_page(),
         ID_CSWAP => {
@@ -1840,6 +1906,12 @@ unsafe extern "system" fn ctl_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM)
         WM_APP_RESULT => {
             let r = Box::from_raw(lp as *mut FetchResult);
             on_result(*r);
+            0
+        }
+        WM_APP_LOGIN => {
+            let id = wp as u32;
+            with(|s| s.accounts.iter_mut().filter(|a| a.id == id).for_each(|a| a.signing_in = false));
+            start_fetch(id);
             0
         }
         WM_SETTINGCHANGE | WM_THEMECHANGED => {
